@@ -297,7 +297,7 @@ def plugin_zh(**kwargs) -> "Plugin":
     英文路径由 ``test_i18n`` 单独覆盖，两边都不能少。
     """
     plugin = Plugin(**kwargs)
-    Plugin._lang = "zh"
+    Plugin._lang = "zh-CN"
     return plugin
 
 
@@ -330,7 +330,7 @@ def isolated_settings(plugin, tmp: Path) -> Path:
     return Path(plugin._settings_path)
 
 
-def render_report(plugin, lang: str = "zh") -> List[str]:
+def render_report(plugin, lang: str = "zh-CN") -> List[str]:
     """把 ``_restore_report``（结构化条目）渲染成**中文**人读文本。
 
     后端从 v0.6.14 起不再在启动时渲染恢复报告（那时语言还没被前端推过来，
@@ -2837,7 +2837,7 @@ def test_log_prefix_branding():
     # 风扇走独立的 "F1Pro Fan:" 前缀，便于在 ~/homebrew/logs/ 里单独捞一条线。
     # 同样用精确计数，防止有人"顺手统一"掉其中几条。
     # 18 → 21：第 18 节的修复新增三条（卸载期间不夺权 / 卸载放弃起线程 ×2）。
-    EXPECTED_FAN_PREFIX = 21
+    EXPECTED_FAN_PREFIX = 23
     fan_hits = occurrences("F1Pro Fan:")
     check(
         f"风扇日志保持独立前缀「F1Pro Fan:」共 {EXPECTED_FAN_PREFIX} 处",
@@ -2854,15 +2854,15 @@ def test_log_prefix_branding():
 
 
 def test_i18n():
-    """18. 双语文案：两表键集一致、占位符一致、切换真的生效、缺键不崩。"""
-    section("18. 后端双语文案（i18n）")
+    """18. 三语文案：三表键集一致、占位符一致、切换真的生效、缺键不崩。"""
+    section("18. 后端三语文案（i18n）")
 
-    zh, en = Plugin._MSG["zh"], Plugin._MSG["en"]
+    zh, tw, en = Plugin._MSG["zh-CN"], Plugin._MSG["zh-TW"], Plugin._MSG["en"]
 
     # 键集必须**完全一致**：任何一边多一条，另一边漏译都该在测试里暴露，
     # 否则漏掉的那条会在界面上显示成英文（或键名），而没人会注意到。
-    check("中英两表键集完全一致", set(zh) == set(en), f"zh-en={set(zh)-set(en)} en-zh={set(en)-set(zh)}")
-    check("两表都非空", len(zh) > 0 and len(en) > 0, f"zh={len(zh)} en={len(en)}")
+    check("简中英三表键集完全一致", set(zh) == set(tw) == set(en), f"zh-tw={set(zh)-set(tw)} tw-zh={set(tw)-set(zh)} zh-en={set(zh)-set(en)} en-zh={set(en)-set(zh)}")
+    check("三表都非空", len(zh) > 0 and len(tw) > 0 and len(en) > 0, f"zh={len(zh)} tw={len(tw)} en={len(en)}")
 
     # 占位符必须一一对应：中文写了 `{label}` 而英文写成 `{name}`，
     # `.format()` 会抛 KeyError、被 `_t` 吞掉后**原样吐出带花括号的模板**，
@@ -2873,7 +2873,16 @@ def test_i18n():
         pe = set(re.findall(r"\{(\w+)\}", en[key]))
         if pz != pe:
             placeholder_mismatch.append((key, sorted(pz), sorted(pe)))
-    check("中英两表占位符一一对应", placeholder_mismatch == [], str(placeholder_mismatch))
+    check("简英两表占位符一一对应", placeholder_mismatch == [], str(placeholder_mismatch))
+
+    # 繁体表也要逐条对齐占位符 —— 它是最容易抄漏的一份（从简体表改写而来）。
+    placeholder_mismatch_tw = []
+    for key in sorted(set(zh) & set(tw)):
+        pz = set(re.findall(r"\{(\w+)\}", zh[key]))
+        pt = set(re.findall(r"\{(\w+)\}", tw[key]))
+        if pz != pt:
+            placeholder_mismatch_tw.append((key, sorted(pz), sorted(pt)))
+    check("简繁两表占位符一一对应", placeholder_mismatch_tw == [], str(placeholder_mismatch_tw))
 
     # 英文表里不该出现中日韩字符（漏译的典型征兆：直接抄了中文那一行）。
     # 允许 `％` 这类全角符号之外的例外极少，这里只查汉字/假名。
@@ -2881,6 +2890,52 @@ def test_i18n():
         k for k, v in en.items() if re.search(r"[\u4e00-\u9fff\u3040-\u30ff]", v)
     ]
     check("英文表里没有残留汉字", cjk_in_en == [], str(cjk_in_en))
+
+    # ---- 繁体表必须真的是繁体（不是简体表换名）----
+    # v0.6.14 之前繁体共用简体表，用户复查时一眼看出"文字仍是简体"。
+    # 判据不能是"两表引用不同对象"（改回同一个对象才该红，但复制一份也能过），
+    # 而必须是**内容本身**：繁体表里不得出现简体专有字。
+    # `池`（电池）繁简同形，故意不收进来。
+    simplified_only = re.compile(r"[设风电复认读诊储选删样线实现应网关调试图节点统传开时会后从动单义确权务备数据变预价]")
+    tw_with_simplified = sorted(
+        k for k, v in tw.items() if simplified_only.search(v)
+    )
+    check(
+        "繁体表里没有简体专有字",
+        tw_with_simplified == [],
+        str(tw_with_simplified[:8]),
+    )
+    # 反向对照：这条判据必须真的会响。简体表里必然含这些字，
+    # 否则说明正则失效、上面的断言是空转的（假绿）。
+    zh_with_simplified = [k for k, v in zh.items() if simplified_only.search(v)]
+    check(
+        "反向对照：同样的判据在简体表上必须命中（否则上一条是空转）",
+        len(zh_with_simplified) > 0,
+        f"命中 {len(zh_with_simplified)} 条",
+    )
+    # 至少要有若干条逐字不同 —— 繁简若只是个别标点之差就说明没真做。
+    differ = [k for k in zh if zh[k] != tw[k]]
+    check("繁简两表有实质差异（不是只差标点）", len(differ) > 30, f"不同 {len(differ)}/{len(zh)} 条")
+
+    # 抽样核对用户点名的那几条用词（用户复查时列出的对照：
+    # 恢复→恢復、回复→回覆、风扇→風扇、设置→設定、电池→電池、充电→充電、
+    # 自动→自動、还原默认曲线→還原預設曲線）。
+    expect_tw = {
+        "mode.auto": "正常充電",
+        "mode.inhibit": "始終旁路",
+        "fan.mode.auto": "自動",
+    }
+    bad_tw = {
+        k: tw.get(k) for k, want in expect_tw.items() if want != str(tw.get(k, ""))
+    }
+    check("繁体表抽样用词正确（充電 / 始終 / 自動）", bad_tw == {}, str(bad_tw))
+    # 这几条在简体表里必须**不是**繁体写法，否则繁简其实没分开。
+    check(
+        "抽样词在简体表里仍是简体（充電→充电、自動→自动 等）",
+        zh["mode.auto"] == "正常充电" and zh["mode.inhibit"] == "始终旁路"
+        and zh["fan.mode.auto"] == "自动",
+        f"{zh['mode.auto']!r} / {zh['mode.inhibit']!r} / {zh['fan.mode.auto']!r}",
+    )
 
     # ---- 翻译行为 ----
     plugin = plugin_en()
@@ -2902,31 +2957,52 @@ def test_i18n():
     missing_arg = plugin._t("err.thresholdAdjusted")
     check("参数缺失时不抛异常", isinstance(missing_arg, str) and len(missing_arg) > 0, missing_arg)
 
-    # ---- set_locale：只认 zh 前缀，其余一律 en ----
+    # ---- set_locale：三值解析，繁体必须优先于简体 ----
     plugin_a = Plugin()
+    asyncio.run(plugin_a.set_locale("schinese"))
+    check("set_locale('schinese') → zh-CN", Plugin._lang == "zh-CN", Plugin._lang)
     asyncio.run(plugin_a.set_locale("zh-CN"))
-    check("set_locale('zh-CN') → zh", Plugin._lang == "zh", Plugin._lang)
+    check("set_locale('zh-CN') → zh-CN", Plugin._lang == "zh-CN", Plugin._lang)
+    asyncio.run(plugin_a.set_locale("tchinese"))
+    check("set_locale('tchinese') → zh-TW", Plugin._lang == "zh-TW", Plugin._lang)
+    asyncio.run(plugin_a.set_locale("zh-Hant"))
+    check("set_locale('zh-Hant') → zh-TW", Plugin._lang == "zh-TW", Plugin._lang)
     asyncio.run(plugin_a.set_locale("en-US"))
     check("set_locale('en-US') → en", Plugin._lang == "en", Plugin._lang)
     asyncio.run(plugin_a.set_locale("fr"))
     check("未知语言一律落回 en", Plugin._lang == "en", Plugin._lang)
     asyncio.run(plugin_a.set_locale("TCHINESE"))
-    check("大小写不敏感（tchinese → zh）", Plugin._lang == "zh", Plugin._lang)
+    check("大小写不敏感（TCHINESE → zh-TW）", Plugin._lang == "zh-TW", Plugin._lang)
+    # 繁体前缀必须**先**判：`zh-tw` 同时命中两份名单，顺序反了会被判成简体。
+    asyncio.run(plugin_a.set_locale("zh-TW"))
+    check("繁简名单重叠时繁体优先（zh-TW 不得被判成简体）", Plugin._lang == "zh-TW", Plugin._lang)
 
     # `set_locale` 必须写**类属性**，否则 `@classmethod` 的 `_t_static` 读不到
     # （曲线校验的报错会顽固留在英文，离线已复现）。
     Plugin._lang = "en"
     plugin_b = Plugin()
-    asyncio.run(plugin_b.set_locale("zh"))
+    asyncio.run(plugin_b.set_locale("schinese"))
     check(
         "set_locale 写的是类属性（classmethod 也看得到）",
         "_lang" not in plugin_b.__dict__ and Plugin._t_static("mode.auto") == zh["mode.auto"],
         f"instance_dict={'_lang' in plugin_b.__dict__} static={Plugin._t_static('mode.auto')}",
     )
+    # 繁体下 classmethod 也必须取到**繁体**文案（同一处缺陷的繁体面）。
+    Plugin._lang = "zh-TW"
+    check(
+        "classmethod 在繁体下取到繁体文案",
+        Plugin._t_static("mode.auto") == tw["mode.auto"],
+        Plugin._t_static("mode.auto"),
+    )
 
     # ---- `_t_static` 未定义时 `_normalize_fan_curve` 会 AttributeError ----
     # 这是一条**真实缺陷的回归守卫**：曲线校验在 classmethod 里取文案，
     # 而它过去只能通过 `self._t`，一旦忘了给类方法留入口就会崩。
+    #
+    # **必须在中文下跑**：上面刚把 `_lang` 设成 `zh-TW`，这里就顺势验繁体
+    # （顺带证明 classmethod 取到的是繁体而不是简体）。
+    # 之前这里漏了语言准备 —— 前面一条断言把 `_lang` 复位成了 `en`，
+    # 于是断言"报错里有『递增』"永远不可能成立（拿到的是英文提示）。
     bad = None
     try:
         Plugin._normalize_fan_curve([[60, 50], [60, 80], [70, 120], [80, 180], [90, 240]])
@@ -2934,7 +3010,30 @@ def test_i18n():
         bad = str(exc)
     except AttributeError as exc:
         bad = f"AttributeError: {exc}"
-    check("曲线校验在 classmethod 里也能取到本地化文案", bad is not None and "递增" in bad, str(bad))
+    check(
+        "曲线校验在 classmethod 里也能取到本地化文案（繁体：遞增）",
+        bad is not None and "遞增" in bad,
+        str(bad),
+    )
+    Plugin._lang = "zh-CN"
+    bad_zh = None
+    try:
+        Plugin._normalize_fan_curve([[60, 50], [60, 80], [70, 120], [80, 180], [90, 240]])
+    except ValueError as exc:
+        bad_zh = str(exc)
+    except AttributeError as exc:
+        bad_zh = f"AttributeError: {exc}"
+    check(
+        "曲线校验在 classmethod 里也能取到本地化文案（简体：递增）",
+        bad_zh is not None and "递增" in bad_zh,
+        str(bad_zh),
+    )
+    check(
+        "曲线校验报错随简繁切换（不是同一份文案）",
+        bool(bad) and bool(bad_zh) and bad != bad_zh,
+        f"tw={bad!r} zh={bad_zh!r}",
+    )
+    Plugin._lang = "en"
 
     # ---- 真实 RPC 错误路径也必须跟随语言（不能只有 _t 的表在双语）----
     # 回归守卫：`set_charge_mode` 里「写入后状态未生效」那条曾是**硬编码中文**
@@ -2953,8 +3052,10 @@ def test_i18n():
         # 失败分支（正是我们要覆盖的那个 raise）。
         kernel_i18n.silently_ignore.add("charge_behaviour")
 
-        Plugin._lang = "zh"
+        Plugin._lang = "zh-CN"
         zh_msg = asyncio.run(plugin_i18n.set_charge_mode("inhibit-charge")).get("error", "")
+        Plugin._lang = "zh-TW"
+        tw_msg = asyncio.run(plugin_i18n.set_charge_mode("inhibit-charge")).get("error", "")
         Plugin._lang = "en"
         en_msg = asyncio.run(plugin_i18n.set_charge_mode("inhibit-charge")).get("error", "")
     finally:
@@ -2968,17 +3069,26 @@ def test_i18n():
         f"en={en_msg!r}",
     )
     check(
-        "该错误随语言切换（中英不同、都非空）",
-        bool(zh_msg) and bool(en_msg) and zh_msg != en_msg,
-        f"zh={zh_msg!r} en={en_msg!r}",
+        "该错误随语言切换（简繁英三者互不相同）",
+        bool(zh_msg) and bool(tw_msg) and bool(en_msg)
+        and len({zh_msg, tw_msg, en_msg}) == 3,
+        f"zh={zh_msg!r} tw={tw_msg!r} en={en_msg!r}",
     )
     check(
         "中文文案就是 err.modeNotApplied 模板渲染出来的",
         zh_msg
-        == Plugin._MSG["zh"]["err.modeNotApplied"].format(
+        == Plugin._MSG["zh-CN"]["err.modeNotApplied"].format(
             mode="inhibit-charge", actual="auto"
         ),
         zh_msg,
+    )
+    check(
+        "繁体文案就是繁体表 err.modeNotApplied 渲染出来的",
+        tw_msg
+        == Plugin._MSG["zh-TW"]["err.modeNotApplied"].format(
+            mode="inhibit-charge", actual="auto"
+        ),
+        tw_msg,
     )
 
     # ---- 启动恢复报告必须是「结构化」的，不能是启动时渲染好的成品文案 ----
@@ -3043,7 +3153,7 @@ def test_i18n():
     )
 
     # 语言切换后报告**逐字节不变** —— 证明它确实与语言解耦。
-    Plugin._lang = "zh"
+    Plugin._lang = "zh-CN"
     report_after = json.loads(json.dumps(report_items))
     check(
         "报告结构不随语言变化（渲染推迟到前端）",
@@ -3056,11 +3166,165 @@ def test_i18n():
     Plugin._lang = "en"
 
 
+def test_handover_without_temperature():
+    section("测温故障与 EC 交还")
+    for action in ("worker", "rpc", "startup", "unload", "write_ignored", "wrong_driver"):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            battery, kernel = make_battery(root)
+            hwmon, ec, temp = make_fan(root)
+            install_fake_sysfs(root, kernel, [battery], hwmon=hwmon, fan=ec)
+            plugin = Plugin()
+            isolated_settings(plugin, root)
+            plugin.FAN_POLL_INTERVAL = 0.03
+            plugin.VERIFY_TIMEOUT = 0.05
+            ec.write(ec.dir / "pwm1_enable", "1")
+            if action in ("worker", "write_ignored", "wrong_driver"):
+                plugin._update_setting("fan_mode", "quiet")
+            (temp / "temp1_input").unlink()
+            if action == "startup":
+                plugin._update_setting("fan_mode", "quiet")
+            if action == "wrong_driver":
+                (battery / "charge_behaviour").unlink()
+                (battery / "charge_control_end_threshold").unlink()
+            if action == "write_ignored":
+                ec.ignored_writes.add("pwm1_enable")
+            if action in ("worker", "write_ignored", "wrong_driver"):
+                live = threading.Thread(target=plugin._fan_control_loop)
+                plugin._fan_thread = live
+                live.start()
+                live.join(4)
+                check(f"{action}: 控制线程退出", not live.is_alive())
+            elif action == "rpc":
+                result = asyncio.run(plugin.set_fan_mode("auto"))
+                check("缺温度时自动 RPC 成功", result["ok"], result)
+            elif action == "startup":
+                asyncio.run(plugin._main())
+            else:
+                asyncio.run(plugin._unload())
+            status = plugin._read_fan_status_sync()
+            failed = action in ("write_ignored", "wrong_driver")
+            check(f"{action}: 独立检查 EC 寄存器", ec.mode_register == int(failed))
+            check(f"{action}: 没有把失败误报为实际 EC 自动", status.get("auto") is (not failed), status)
+            check(f"{action}: 未确认时有持续错误", bool(status.get("handover_error")) == failed)
+            if action != "unload":
+                check(f"{action}: 启动时不重新尝试手动", plugin._load_settings().get("fan_mode", "auto") == "auto")
+
+
+def test_handover_retry_and_temperature_loss_during_reclaim():
+    section("交还重试与重新接管期间丢温度")
+    for scenario in ("retry", "reclaim"):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            battery, kernel = make_battery(root)
+            hwmon, ec, temp = make_fan(root)
+            install_fake_sysfs(root, kernel, [battery], hwmon=hwmon, fan=ec)
+            plugin = Plugin()
+            isolated_settings(plugin, root)
+            plugin._update_setting("fan_mode", "quiet")
+            writes = []
+            write = plugin._write_node
+
+            def fault(path, value, attempts=3):
+                node = Path(path).name
+                writes.append((node, value))
+                if scenario == "retry" and len(writes) == 1:
+                    # 模拟底层写入重试已耗尽，本轮交还未能写到驱动。
+                    raise OSError("transient EC write failure")
+                write(path, value, attempts)
+                if scenario == "reclaim" and (node, value) == ("pwm1_enable", "1"):
+                    (temp / "temp1_input").unlink()
+
+            plugin._write_node = fault
+            if scenario == "retry":
+                ec.write(ec.dir / "pwm1_enable", "1")
+                result = asyncio.run(plugin.set_fan_mode("auto"))
+                check("暂时写入失败后重试并确认自动", result["ok"] and ec.mode_register == 0, result)
+                check("只重试一次交还", writes == [("pwm1_enable", "2")] * 2, writes)
+            else:
+                worker = threading.Thread(target=plugin._fan_control_loop)
+                plugin._fan_thread = worker
+                plugin.FAN_POLL_INTERVAL = 10
+                worker.start()
+                worker.join(1)
+                stopped = not worker.is_alive()
+                if not stopped:
+                    plugin._stop_fan_controller()
+                check("接管期间丢温度时同一轮交还，不按旧温度写 PWM",
+                      stopped and ec.mode_register == 0 and writes == [("pwm1_enable", "1"), ("pwm1_enable", "2")], writes)
+
+
+def test_settings_updates_are_serialized():
+    section("充电和风扇并发保存")
+    with tempfile.TemporaryDirectory() as name:
+        root = Path(name)
+        battery, kernel = make_battery(root)
+        hwmon, ec, _ = make_fan(root)
+        install_fake_sysfs(root, kernel, [battery], hwmon=hwmon, fan=ec)
+        plugin = Plugin()
+        path = isolated_settings(plugin, root)
+        save = plugin._save_settings
+        charge_snapshot = threading.Event()
+        fan_snapshot = threading.Event()
+        charge_written = threading.Event()
+
+        def scheduled_save(data):
+            if "fan_mode" not in data:
+                charge_snapshot.set()
+                fan_snapshot.wait(0.3)
+                save(data)
+                charge_written.set()
+            else:
+                fan_snapshot.set()
+                if not charge_written.wait(4):
+                    raise RuntimeError("charge write never completed")
+                save(data)
+
+        plugin._save_settings = scheduled_save
+
+        async def update():
+            charge = asyncio.create_task(plugin.set_charge_threshold(80))
+            assert await asyncio.to_thread(charge_snapshot.wait, 4)
+            return await asyncio.gather(charge, plugin.set_fan_mode("auto"))
+
+        charge, fan = asyncio.run(update())
+        check("两个并发 RPC 均成功", charge["ok"] and fan["ok"], (charge, fan))
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        check("后写风扇设置不会覆盖已保存的 80% 上限", saved == {"threshold": 80, "fan_mode": "auto"}, saved)
+
+
+def test_settings_replace_failure():
+    section("独立临时文件与落盘失败清理")
+    with tempfile.TemporaryDirectory() as name:
+        root = Path(name)
+        plugin = Plugin()
+        path = isolated_settings(plugin, root)
+        plugin._update_setting("threshold", 80)
+        attempted = []
+
+        def reject(source, destination):
+            attempted.append(Path(source))
+            raise OSError("simulated replace failure")
+
+        from unittest.mock import patch
+        with patch.object(os, "replace", side_effect=reject):
+            for mode in ("quiet", "auto"):
+                try:
+                    plugin._update_setting("fan_mode", mode)
+                except OSError:
+                    pass
+        check("两次尝试分别使用同目录的独立文件", len(attempted) == 2 and len(set(attempted)) == 2 and all(tmp.parent == path.parent for tmp in attempted), attempted)
+        check("失败后临时文件均清理", all(not tmp.exists() for tmp in attempted))
+        check("写入失败不损坏原始设置", json.loads(path.read_text(encoding="utf-8")) == {"threshold": 80})
+
+
 def main():
     tests = [
         test_status_and_modes,
         test_write_verification,
         test_threshold_bounds,
+        test_settings_updates_are_serialized,
+        test_settings_replace_failure,
         test_restore_on_start,
         test_unsupported_kernel,
         test_battery_selection,
@@ -3072,6 +3336,8 @@ def main():
         test_fan_safety_paths,
         test_fan_safety_overrides_deadband,
         test_fan_handover_gate_and_no_early_exit,
+        test_handover_without_temperature,
+        test_handover_retry_and_temperature_loss_during_reclaim,
         test_fan_unconfirmed_control_paths,
         test_fan_transition_serialization,
         test_fan_unload_and_start_failure,

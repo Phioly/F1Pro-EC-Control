@@ -66,6 +66,8 @@ interface Result {
 interface FanState {
   available: boolean;
   reason?: string | null;
+  handover_available?: boolean;
+  handover_error?: string | null;
   mode: string;
   mode_label: string;
   controller: string;
@@ -409,7 +411,7 @@ function Content() {
    * 不在运行中切换语言：Steam 的语言设置改了要重启客户端才生效，
    * 插件跟随重启后的挂载即可，不必监听变更（也就不会引入监听开销）。
    */
-  const [{ t, lang }] = useState(() => createTranslator());
+  const [{ t, lang, htmlLang }] = useState(() => createTranslator());
 
   /**
    * 把语言推给后端一次（见模块顶层 `pushLocale` 的说明）。
@@ -872,7 +874,7 @@ function Content() {
     const presetButtons: string[] = ["quiet", "balanced", "performance"];
 
     return (
-      <div ref={rootRef}>
+      <div ref={rootRef} lang={htmlLang}>
         <PanelSection>
           <PanelSectionRow>
             <ButtonItem layout="below" onClick={() => setView("main")}>
@@ -996,7 +998,7 @@ function Content() {
                 : ""}
               <br />
               {t("fan.diag.controlMethod", {
-                value: fan?.manual ? t("fan.manual") : t("fan.ecAuto"),
+                value: fan?.manual ? t("fan.manual") : fan?.auto ? t("fan.ecAuto") : t("common.unknown"),
               })}
               <br />
               {t("fan.diag.safetyTemp", { value: fan?.safety_temp ?? "--" })}
@@ -1016,16 +1018,18 @@ function Content() {
 
   if (error && !state) {
     return (
-      <PanelSection title="F1Pro EC Control">
-        <PanelSectionRow>
-          <div style={{ whiteSpace: "normal", lineHeight: 1.35 }}>{error}</div>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={refresh}>
-            {t("common.reload")}
-          </ButtonItem>
-        </PanelSectionRow>
-      </PanelSection>
+      <div lang={htmlLang}>
+        <PanelSection title="F1Pro EC Control">
+          <PanelSectionRow>
+            <div style={{ whiteSpace: "normal", lineHeight: 1.35 }}>{error}</div>
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={refresh}>
+              {t("common.reload")}
+            </ButtonItem>
+          </PanelSectionRow>
+        </PanelSection>
+      </div>
     );
   }
 
@@ -1033,6 +1037,7 @@ function Content() {
 
   /** 风扇节点是否可用（不可用时整块降级成一行原因，不摆没用的按钮）。 */
   const fanAvailable = fan?.available ?? false;
+  const fanHandoverAvailable = fan?.handover_available ?? false;
 
   const acOnline: boolean | null = state?.ac_online ?? null;
 
@@ -1095,7 +1100,7 @@ function Content() {
     : t("battery.summary", { status: summaryStatus, limit: limitText });
 
   return (
-    <div ref={rootRef}>
+    <div ref={rootRef} lang={htmlLang}>
       <PanelSection title={t("battery.section")}>
         <PanelSectionRow>
           <div style={{ display: "flex", justifyContent: "space-between", width: "100%" }}>
@@ -1161,7 +1166,17 @@ function Content() {
       </PanelSection>
 
       <PanelSection title={t("fan.section")}>
-        {fanAvailable ? (
+        {fan?.handover_error && (
+          <PanelSectionRow><div style={blockStyle}>{fan.handover_error}</div></PanelSectionRow>
+        )}
+        {!fanAvailable && (
+          <PanelSectionRow>
+            <div style={{ ...blockStyle, opacity: 0.8 }}>
+              {fan?.reason ?? fanError ?? t("fan.unavailableDefault")}
+            </div>
+          </PanelSectionRow>
+        )}
+        {(fanAvailable || fanHandoverAvailable) && (
           <>
             <PanelSectionRow>
               <div style={rowStyle}>
@@ -1175,8 +1190,9 @@ function Content() {
             <PanelSectionRow>
               <div style={blockStyle}>
                 {t("fan.currentMode")}
-                <b>{fan?.mode ? fanModeLabel(fan.mode) : t("common.unknown")}</b>
-                {fan?.manual ? t("fan.manual") : t("fan.ecAuto")}
+                <b>{fan?.auto ? fanModeLabel("auto") : fan?.manual && fanAvailable && !fan.handover_error && fan.mode !== "auto"
+                  ? fanModeLabel(fan.mode) : t("common.unknown")}</b>
+                {fan?.manual ? t("fan.manual") : fan?.auto ? t("fan.ecAuto") : t("common.unknown")}
               </div>
             </PanelSectionRow>
             {/*
@@ -1189,32 +1205,27 @@ function Content() {
               `ButtonItem` 内部还有一层我们控制不到的宽度约束，别再和它较劲 ——
               独占一行是 QAM 里最稳、也最统一的排布。
             */}
-            {FAN_MODE_ORDER.map((mode) => (
+            {FAN_MODE_ORDER.filter((mode) => fanAvailable || mode === "auto").map((mode) => (
               <PanelSectionRow key={mode}>
                 <ButtonItem
                   layout="below"
-                  disabled={fanBusy}
+                  disabled={fanBusy || (mode === "auto" && !fanHandoverAvailable)}
                   onClick={() => changeFanMode(mode)}
                 >
-                  {fan?.mode === mode
+                  {(mode === "auto" ? fan?.auto : fan?.manual && fan.mode === mode && !fan.handover_error)
                     ? t("battery.checked", { label: fanModeLabel(mode) })
                     : fanModeLabel(mode)}
                 </ButtonItem>
               </PanelSectionRow>
             ))}
-            <PanelSectionRow>
-              <ButtonItem layout="below" onClick={() => setView("fan")}>
-                {t("fan.editCurve")}
-              </ButtonItem>
-            </PanelSectionRow>
+            {fanAvailable && (
+              <PanelSectionRow>
+                <ButtonItem layout="below" onClick={() => setView("fan")}>
+                  {t("fan.editCurve")}
+                </ButtonItem>
+              </PanelSectionRow>
+            )}
           </>
-        ) : (
-          // 不可用时**只留一行原因**，不要摆一排点了没反应的按钮。
-          <PanelSectionRow>
-            <div style={{ ...blockStyle, opacity: 0.8 }}>
-              {fan?.reason ?? fanError ?? t("fan.unavailableDefault")}
-            </div>
-          </PanelSectionRow>
         )}
       </PanelSection>
 
@@ -1283,11 +1294,7 @@ function Content() {
             })}
             <br />
             {t("diag.fan", { value: fan?.controller ?? t("diag.fanNotDetected") })}
-            {fan?.available === false
-              ? ` · ${t("diag.fanUnavailable")}`
-              : fan?.manual
-                ? ` · ${t("diag.fanManual")}`
-                : ` · ${t("diag.fanEcAuto")}`}
+            {` · ${fan?.manual ? t("diag.fanManual") : fan?.auto ? t("diag.fanEcAuto") : t("common.unknown")}`}
             {state && !state.supports_awake_bypass ? (
               <>
                 <br />

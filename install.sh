@@ -44,31 +44,116 @@ echo "目标目录 : $DEST_DIR"
 echo "归属用户 : $TARGET_OWNER:$TARGET_GROUP"
 echo
 
-sudo mkdir -p "$DEST_ROOT"
+# Prepare and validate outside the Decky scan directory, on the same filesystem.
+sudo mkdir -p -- "$DEST_ROOT"
+DEST_ROOT="$(cd "$DEST_ROOT" && pwd -P)"
+DEST_DIR="$DEST_ROOT/$PLUGIN_NAME"
+exec {install_lock}<"$DEST_ROOT"
+if ! flock -n "$install_lock"; then
+  echo "错误：不能取得安装锁，未修改现有插件。" >&2
+  exit 1
+fi
 
-for legacy in "${LEGACY_PLUGIN_NAMES[@]}"; do
-  legacy_dir="$DEST_ROOT/$legacy"
-  if [ -d "$legacy_dir" ]; then
-    echo "清理旧插件目录：$legacy_dir"
-    sudo rm -rf "$legacy_dir"
+work="$(sudo mktemp -d -- "$DEST_ROOT/../.f1pro-ec-control.XXXXXXXX")"
+new="$work/new"
+previous="$work/previous"
+switching=0
+restart_attempted=0
+committed=0
+had_previous=0
+
+rollback() {
+  local rc=$? failed=0 name saved
+  trap - EXIT
+  trap '' INT TERM HUP
+  if (( committed )); then return "$rc"; fi
+  # If new vanished during the switch, the rename succeeded (even across a signal).
+  if (( switching )) && ! sudo test -e "$new"; then
+    sudo mv -T -- "$DEST_DIR" "$new" || failed=1
+  fi
+  for name in "$PLUGIN_NAME" "${LEGACY_PLUGIN_NAMES[@]}"; do
+    saved="$previous/$name"
+    if sudo test -e "$saved" || sudo test -L "$saved"; then
+      if sudo test -e "$DEST_ROOT/$name" || sudo test -L "$DEST_ROOT/$name"; then
+        failed=1
+      else
+        sudo mv -T -- "$saved" "$DEST_ROOT/$name" || failed=1
+      fi
+    fi
+  done
+  if (( restart_attempted && ! failed )); then
+    if ! sudo systemctl restart plugin_loader || ! sudo systemctl is-active --quiet plugin_loader; then
+      echo "已恢复原目录，但 Decky 未能重新启动。" >&2
+      failed=1
+    fi
+  fi
+  if (( failed )); then
+    echo "错误：回滚未完全完成；保留现场：$work" >&2
+  else
+    sudo rm -rf -- "$work" || echo "未能清理临时目录：$work" >&2
+  fi
+  return "$rc"
+}
+trap rollback EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+if [ "$(sudo stat -c '%d' -- "$work")" != "$(sudo stat -c '%d' -- "$DEST_ROOT")" ]; then
+  echo "错误：暂存目录和插件目录不在同一文件系统，未修改现有插件。" >&2
+  exit 1
+fi
+
+sudo mkdir -- "$new" "$previous"
+for name in main.py plugin.json package.json README.md LICENSE; do
+  sudo cp -- "$SRC_DIR/$name" "$new/$name"
+done
+sudo cp -r -- "$SRC_DIR/dist" "$new/dist"
+
+sudo python3 -I - "$new" "$PLUGIN_NAME" <<'PYTHON'
+import ast
+import json
+from pathlib import Path
+import sys
+
+root, expected_name = Path(sys.argv[1]), sys.argv[2]
+try:
+    for name in ("main.py", "plugin.json", "package.json", "README.md", "LICENSE", "dist/index.js"):
+        path = root / name
+        if not path.is_file() or path.stat().st_size == 0:
+            raise ValueError(f"missing or empty file: {name}")
+    if any(path.is_symlink() for path in root.rglob("*")):
+        raise ValueError("unexpected symlink in staged plugin")
+    plugin = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
+    package = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    if plugin.get("name") != expected_name or "root" not in plugin.get("flags", []):
+        raise ValueError("invalid Decky name or root flag")
+    if package.get("main") != "dist/index.js":
+        raise ValueError("unexpected frontend entry point")
+    ast.parse((root / "main.py").read_bytes(), filename="main.py")
+except (OSError, ValueError, AttributeError, TypeError, SyntaxError) as exc:
+    sys.exit(f"安装文件校验失败：{exc}")
+PYTHON
+sudo chown -R -- "$TARGET_OWNER:$TARGET_GROUP" "$new"
+
+# Only validated files reach the live tree. Backups are never visible to Decky.
+for name in "$PLUGIN_NAME" "${LEGACY_PLUGIN_NAMES[@]}"; do
+  path="$DEST_ROOT/$name"
+  if sudo test -e "$path" || sudo test -L "$path"; then
+    sudo mv -T -- "$path" "$previous/$name"
+    had_previous=1
   fi
 done
-
-# 只复制运行所需的文件，避免把 node_modules / src 带进插件目录。
-sudo rm -rf "$DEST_DIR"
-sudo mkdir -p "$DEST_DIR"
-sudo cp "$SRC_DIR/main.py" "$DEST_DIR/"
-sudo cp "$SRC_DIR/plugin.json" "$DEST_DIR/"
-sudo cp "$SRC_DIR/package.json" "$DEST_DIR/"
-sudo cp "$SRC_DIR/README.md" "$DEST_DIR/"
-sudo cp "$SRC_DIR/LICENSE" "$DEST_DIR/"
-sudo cp -r "$SRC_DIR/dist" "$DEST_DIR/dist"
-
-# 把上面那些 sudo 写出来的文件交还给登录用户（必须在重启 Decky 之前，
-# 这样 loader 首次扫描时看到的就是正确的属主）。
-sudo chown -R "$TARGET_OWNER:$TARGET_GROUP" "$DEST_DIR"
-
-echo "已复制，正在重启 Decky…"
+switching=1
+sudo mv -T -- "$new" "$DEST_DIR"
+restart_attempted=1
 sudo systemctl restart plugin_loader
+sudo systemctl is-active --quiet plugin_loader
+committed=1
 
+if (( had_previous )); then
+  echo "旧版备份（位于 Decky 扫描目录之外）：$previous"
+else
+  sudo rm -rf -- "$work" || echo "未能清理临时目录：$work" >&2
+fi
 echo "完成。回到游戏模式，在 QAM 的 Decky 中找到「$PLUGIN_NAME」。"

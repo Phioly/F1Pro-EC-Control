@@ -7,10 +7,11 @@
  * 运行：node tests/test_display.mjs
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
+import ts from "typescript";
 
 const here = dirname(fileURLToPath(import.meta.url));
 // 统一换行符：Windows 编辑器可能把源码存成 CRLF，会让下文的 `\n\n` 匹配失效。
@@ -570,7 +571,7 @@ check(
 // 和 "minmax(0,1fr) 下相邻按钮底色块重叠、文字叠在一起"两种问题 ——
 // ButtonItem 内部还有一层我们控制不到的宽度约束，别再和它较劲。
 const quickList = pickOrNull(
-  /\{FAN_MODE_ORDER\.map\(\(mode\) => \([\s\S]*?\n            \)\)\}/,
+  /\{FAN_MODE_ORDER\.[^\n]*?\.map\(\(mode\) => \([\s\S]*?\n            \)\)\}/,
   "主页模式按钮列表",
 );
 check(
@@ -580,7 +581,7 @@ check(
 );
 check(
   "模式按钮逐个映射 FAN_MODE_ORDER（数量由常量决定）",
-  /FAN_MODE_ORDER\.map/.test(quickList) && /key=\{mode\}/.test(quickList),
+  /FAN_MODE_ORDER\.[^\n]*?\.map/.test(quickList) && /key=\{mode\}/.test(quickList),
   true,
 );
 check(
@@ -591,7 +592,7 @@ check(
 // 选中项要有可辨识的标记，否则用户看不出当前是哪个模式。
 check(
   "当前模式在按钮上标出（用 checked 模板，不硬编码勾号）",
-  /fan\?\.mode === mode/.test(quickList) &&
+  /fan\.mode === mode/.test(quickList) &&
     /t\("battery\.checked", \{ label: fanModeLabel\(mode\) \}\)/.test(quickList),
   true,
 );
@@ -829,11 +830,6 @@ const mainFanSection = pick(
   /<PanelSection title=\{t\("fan\.section"\)\}>[\s\S]*?\n      <\/PanelSection>\n\n      <PanelSection title=\{t\("settings\.section"\)\}>/,
   "主页风扇区块",
 );
-check(
-  "主页风扇区按可用性分支渲染",
-  /\{fanAvailable \? \([\s\S]*?\) : \([\s\S]*?\)\}/.test(mainFanSection),
-  true,
-);
 // 规格二十五要求主页面直接看到 Current PWM，不是只给个进子页面的按钮。
 check(
   "主页直接显示实时 PWM",
@@ -848,19 +844,49 @@ check(
   true,
 );
 check("主页显示转速", /fan\?\.rpm != null \? `\$\{fan\.rpm\} RPM`/.test(mainFanSection), true);
-// 降级分支里不能出现模式按钮（否则等于摆了一排死控件）。
-const degradeBranch = mainFanSection.slice(mainFanSection.indexOf(") : ("));
-check(
-  "不可用时降级分支不含模式按钮",
-  /changeFanMode/.test(degradeBranch),
-  false,
-);
-// 降级分支必须给出原因，不能是空白。
-check(
-  "不可用时给出具体原因",
-  /fan\?\.reason \?\? fanError/.test(degradeBranch),
-  true,
-);
+// Compile and execute the actual section with stubbed Decky components.
+const fanSectionMarkup = mainFanSection.slice(0, mainFanSection.lastIndexOf("<PanelSection title="));
+const fanSectionJs = ts.transpileModule(`function render() { return (${fanSectionMarkup}); }`, {
+  compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "h", jsxFragmentFactory: "Fragment", target: ts.ScriptTarget.ES2020 },
+  fileName: "fan-section.tsx",
+}).outputText;
+const renderFanSection = (fan) => {
+  const buttons = [];
+  const t = (key, args) => args ? `${key}:${args.label}` : key;
+  const h = (tag, props, ...children) => ({ tag, props, children });
+  const changeFanMode = (mode) => buttons.push(mode);
+  const render = new Function("env", `const { fan, h, t, changeFanMode } = env;
+    const Fragment = 'fragment', PanelSection = 'section', PanelSectionRow = 'row', ButtonItem = 'button';
+    const fanAvailable = fan.available, fanHandoverAvailable = fan.handover_available;
+    const rowStyle = {}, blockStyle = {}, fanBusy = false, fanError = null;
+    const fanModeLabel = (mode) => mode, setView = () => {};
+    const FAN_MODE_ORDER = ['auto', 'quiet', 'balanced', 'performance', 'custom'];
+    ${fanSectionJs}
+    return render();`);
+  const labels = [];
+  const texts = [];
+  function visit(node) {
+    if (typeof node === "string") texts.push(node);
+    else if (Array.isArray(node)) node.forEach(visit);
+    else if (node && typeof node === "object") {
+      if (node.tag === "button") {
+        labels.push(...node.children);
+        if (!node.props.disabled) node.props.onClick();
+      }
+      visit(node.children);
+    }
+  }
+  visit(render({ fan, h, t, changeFanMode }));
+  return { buttons, labels, texts };
+};
+const partial = renderFanSection({ available: false, handover_available: true, reason: "No temperature", mode: "auto", handover_error: "Handover unconfirmed" });
+check("缺测温但能交还时，只有自动按钮能发出 RPC", partial.buttons.join(","), "auto");
+check("交还未确认不勾选已保存的自动模式", partial.labels.includes("auto") && !partial.labels.includes("battery.checked:auto"), true);
+check("同时显示测温故障和交还未确认", partial.texts.includes("No temperature") && partial.texts.includes("Handover unconfirmed"), true);
+const unavailable = renderFanSection({ available: false, handover_available: false });
+check("控制节点也不可用时没有控制按钮", unavailable.labels.length, 0);
+const confirmed = renderFanSection({ available: false, handover_available: true, mode: "auto", auto: true });
+check("缺测温不影响显示已确认的自动控制", confirmed.labels.join(","), "battery.checked:auto");
 
 // ---------------------------------------------------------------- 品牌一致性
 //
@@ -912,8 +938,12 @@ check("插件注册名用新名", pluginName.includes(`name: "${BRAND}"`), true)
 // 兜底错误区块（state 读不到时显示的那个）也带标题，同样要守。
 // 它紧跟在 `if (error && !state)` 之后，用这个特征定位，
 // 比用 "title 后面跟 PanelSectionRow" 稳（后者会被别的区块误匹配）。
+//
+// 允许 `return (` 与 `<PanelSection` 之间夹一层 `<div lang=...>` ——
+// 这个外层 div 是**中文字形修正**挂 `lang` 用的（见 src/index.tsx 的
+// `htmlLang`）。写成可选的，区块裸返回或包一层都能匹配上。
 const fallbackSection = grab(
-  /if \(error && !state\) \{\s*\n\s*return \(\s*\n\s*<PanelSection title="[^"]*">/,
+  /if \(error && !state\) \{\s*\n\s*return \(\s*\n\s*(?:<div\b[^>]*>\s*\n\s*)?<PanelSection title="[^"]*">/,
 );
 check(
   "兜底错误区块标题用新名",
@@ -1666,18 +1696,50 @@ if (tickBody !== null) {
 
 console.log("\n=== 双语文案（i18n）===");
 
-// 直接 import 真实的 i18n 模块（纯函数、不依赖 React），
-// 这样测的就是运行时真正会执行的那份代码。
-const i18n = await import(pathToFileURL(join(here, "..", "src", "i18n", "index.ts")).href)
-  .catch(() => null);
+/**
+ * 真 import `src/i18n/index.ts`，返回模块命名空间。
+ *
+ * **为什么不是直接 import 那个路径**：裸 node 能解析 `.ts` 文件本身，但
+ * **解析不了无扩展名的相对导入**（`./keys`）—— 会报
+ * `Cannot find module .../keys`。而 TS 的惯例恰恰就是省略扩展名。
+ *
+ * 做法：把 `src/i18n/` 的四个文件复制到临时目录，**只给相对导入补上 `.ts`**，
+ * 再 import 副本。类型剥离交给 node 自己做 —— 早先试过"整份源码用正则剥 TS
+ * 再 new Function"，被多行泛型 / `as const` / 对象类型标注反复打败，别再走那条路。
+ */
+const importI18nModule = async () => {
+  const dir = mkdtempSync(join(tmpdir(), "f1pro-i18n-"));
+  for (const file of ["keys.ts", "zh-CN.ts", "zh-TW.ts", "en-US.ts", "index.ts"]) {
+    const src = readFileSync(join(here, "..", "src", "i18n", file), "utf-8");
+    writeFileSync(
+      join(dir, file),
+      src.replace(/from\s+"(\.[^"]+)"/g, (m, spec) =>
+        spec.endsWith(".ts") ? m : `from "${spec}.ts"`,
+      ),
+    );
+  }
+  return import(pathToFileURL(join(dir, "index.ts")).href);
+};
 
-if (i18n === null) {
-  // .ts 不能在裸 node 里 import（需要 tsc / 构建）。退化成**解析真实源文件**，
-  // 仍然不复制逻辑：用正则把三张表和判定规则读出来再求值。
+// 真模块优先；取不到才退化成"解析源文件 + 求值"。
+//
+// 注意下面整个测试段**无条件执行**（早先写成 `if (i18n === null) { ... }`，
+// 结果真模块 import 成功时整段被跳过、还打印"全部通过" —— 那是静默假绿，
+// 比不做测试更糟）。现在真模块永远优先；只有拿不到时才用退化路径。
+const i18n = await importI18nModule().catch(() => null);
+
+check(
+  "能真求值 src/i18n/index.ts（退化路径覆盖度低得多）",
+  i18n !== null,
+  true,
+);
+
+{
+  // 退化路径：仍然**不复制逻辑**，用正则把名单读出来再重建判定。
   const keysSrc = readFileSync(join(here, "..", "src", "i18n", "keys.ts"), "utf-8");
   const idxSrc = readFileSync(join(here, "..", "src", "i18n", "index.ts"), "utf-8");
 
-  // CHINESE_LOCALES 名单（真值表）
+  // 名单（真值表）
   const listMatch = idxSrc.match(/const CHINESE_LOCALES = \[([\s\S]*?)\];/);
   check("能定位到 CHINESE_LOCALES", Boolean(listMatch), true);
   const chineseLocales = [...listMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
@@ -1689,47 +1751,183 @@ if (i18n === null) {
     "true",
   );
 
-  // 用**抽取出的名单**重建判定，再跑不同输入 —— 与后端 set_locale 同一套语义。
+  // 简繁判定必须"先繁后简" —— 繁体名单是中文总表的**真子集**，
+  // 所以源码里只需要两份表：总表 + 繁体细分表。
+  // 早先这里还断言过一份 `SIMPLIFIED_LOCALES`，但它在实现里从没被读过
+  // （`resolveLanguage` 是"命中繁体就返回 zh-TW，否则落 zh-CN"），
+  // 一份永不读的名单等于第二份真值表 —— 拆掉它，判定顺序才是唯一的真相。
+  const twListMatch = idxSrc.match(/const TRADITIONAL_LOCALES = \[([\s\S]*?)\];/);
+  check("能定位到 TRADITIONAL_LOCALES", Boolean(twListMatch), true);
+  const twLocales = [...twListMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  check("繁体名单含 Steam 的 tchinese", String(twLocales.includes("tchinese")), "true");
+  check("繁体名单不含 schinese（否则简体会被判成繁体）",
+    String(twLocales.includes("schinese")), "false");
+
+  // 用**抽取出的两份名单**重建判定 —— 与后端 set_locale 同一套语义。
   const resolve = (locales) => {
     if (!locales || locales.length === 0) return "en";
     for (const locale of locales) {
       if (typeof locale !== "string") continue;
-      if (chineseLocales.includes(locale.trim().toLowerCase())) return "zh";
+      const v = locale.trim().toLowerCase();
+      if (!chineseLocales.includes(v)) continue;
+      return twLocales.includes(v) ? "zh-TW" : "zh-CN";
     }
     return "en";
   };
-  check("schinese → zh", resolve(["schinese"]), "zh");
-  check("tchinese → zh（繁体也走中文）", resolve(["tchinese"]), "zh");
+  check("schinese → zh-CN", resolve(["schinese"]), "zh-CN");
+  check("tchinese → zh-TW（繁体走繁体表）", resolve(["tchinese"]), "zh-TW");
   check("en → en", resolve(["en"]), "en");
   check("japanese → en", resolve(["japanese"]), "en");
   check("koreana → en", resolve(["koreana"]), "en");
   check("空列表 → en（探测失败退回英文）", resolve([]), "en");
   check("null → en", resolve(null), "en");
   check("undefined → en", resolve(undefined), "en");
-  check("大小写不敏感", resolve(["SCHINESE"]), "zh");
-  check("列表里任一为中文即判中文", resolve(["en", "tchinese"]), "zh");
+  check("大小写不敏感（简体）", resolve(["SCHINESE"]), "zh-CN");
+  check("大小写不敏感（繁体）", resolve(["TCHINESE"]), "zh-TW");
+  check("列表里任一为中文即判中文", resolve(["en", "tchinese"]), "zh-TW");
   check(
     "非字符串项被跳过、不影响判定",
     resolve([null, 42, "en"]),
     "en",
   );
+
+  // 两套名单**允许且有意的重叠**：`CHINESE_LOCALES` 是"中文"总表，
+  // `TRADITIONAL_LOCALES` 是其中的繁体细分。判定顺序必须是"先查繁体、再查总表"
+  // （`resolveLanguage` 里就是先 TRADITIONAL 后兜底），顺序颠倒会让繁体全判成简体。
+  // 这里断言两者**确实是子集关系**，而不是互斥 —— 互斥反而说明名单写错了。
+  const twNotInAll = twLocales.filter((v) => !chineseLocales.includes(v));
   check(
-    "中文名单与后端 _ZH_LANG_HINTS 一致（两侧不能各认一套）",
-    chineseLocales.includes("zh") &&
-      // 后端认前缀，这里认全等；两者对 schinese / tchinese / zh* 的结论必须相同
-      /_ZH_LANG_HINTS[\s\S]*?"zh"[\s\S]*?"schinese"[\s\S]*?"tchinese"/.test(
-        readFileSync(join(here, "..", "main.py"), "utf-8"),
-      ),
+    "繁体名单是中文总表的子集（判定顺序必须繁体优先）",
+    twNotInAll.join(","),
+    "",
+  );
+  check(
+    "总表里存在需要靠顺序区分的繁体项（否则顺序无所谓，断言无意义）",
+    twLocales.length > 0,
+    true,
+  );
+  // 前后端的两套名单必须对得上：前端认的标识，后端也得认；
+  // 而且**简繁分组也必须一致**（否则前端显示繁体、后端报错仍是简体）。
+  const pySrc = readFileSync(join(here, "..", "main.py"), "utf-8");
+  const pyCn = pySrc.match(/_ZH_LANG_HINTS = \(([\s\S]*?)\)/);
+  const pyTw = pySrc.match(/_ZH_TW_LANG_HINTS = \(([\s\S]*?)\)/);
+  check("后端能定位到两份名单", Boolean(pyCn && pyTw), true);
+  const pyCnList = [...pyCn[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  const pyTwList = [...pyTw[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  // 后端认前缀（`startswith`），前端认全等；比较时只看前端那份是否被后端覆盖。
+  // 这里的 `cnLocales` 就是中文总表 —— 后端的两份名单合起来要能覆盖它全部。
+  const cnLocales = chineseLocales;
+  const cnCovered = cnLocales.filter(
+    (v) => !pyCnList.some((h) => v.startsWith(h)) && !pyTwList.some((h) => v.startsWith(h)),
+  );
+  check("中文总表全被后端两份名单覆盖", cnCovered.join(","), "");
+  const twCovered = twLocales.filter(
+    (v) => !pyTwList.some((h) => v.startsWith(h)),
+  );
+  check("繁体名单全被后端 _ZH_TW_LANG_HINTS 覆盖", twCovered.join(","), "");
+  check(
+    "后端也确实认 Steam 的 schinese / tchinese",
+    pyCnList.includes("schinese") && pyTwList.includes("tchinese"),
     true,
   );
 
-  // 两张表：键集一致 + 占位符一致 + 英文表无汉字
+  // --- 根节点 lang（中文字形修正）---
+  //
+  // 必须**真求值** `resolveHtmlLang` 而不是断言源码里有个字符串：
+  // 字形问题（`复` 在日标字体里偏窄）能不能修好，取决于这个函数对不同
+  // Steam 标识吐出的标签对不对 —— 吐错标签等于没修。
+  //
+  // 求值方式与下面 `createTranslator` 一致：**复制到临时目录、补 `.ts` 后缀后
+  // 真 import**。早先这里是"把函数体正则抠出来塞进 new Function"，在
+  // `resolveHtmlLang` 变成 `resolveLanguage` 的一层封装后就崩了
+  // （闭包里引用的 `resolveLanguage` 不在作用域里）—— 这类"抠函数体"的
+  // 求值方式天生脆弱，凡是函数可能互相调用就别用。
+  const htmlLangMod = i18n;
+  const resolveHtmlLang = htmlLangMod.resolveHtmlLang;
+  check("schinese → zh-CN（简体）", resolveHtmlLang(["schinese"]), "zh-CN");
+  check("tchinese → zh-TW（繁体，字形与简体不同）", resolveHtmlLang(["tchinese"]), "zh-TW");
+  check("zh-hk → zh-TW", resolveHtmlLang(["zh-hk"]), "zh-TW");
+  check("zh-hant → zh-TW", resolveHtmlLang(["zh-hant"]), "zh-TW");
+  check("zh-cn → zh-CN", resolveHtmlLang(["zh-cn"]), "zh-CN");
+  check("zh-hans → zh-CN", resolveHtmlLang(["zh-hans"]), "zh-CN");
+  check("通用 zh → zh-CN（简繁不可辨，跟随主流默认）", resolveHtmlLang(["zh"]), "zh-CN");
+  check("en → en", resolveHtmlLang(["en"]), "en");
+  check("japanese → en（日文界面不给日标 lang）", resolveHtmlLang(["japanese"]), "en");
+  check("空 / null / undefined → en", resolveHtmlLang([]), "en");
+  check(
+    "非字符串项被跳过、不影响判定",
+    resolveHtmlLang([null, 42, "schinese"]),
+    "zh-CN",
+  );
+  // 简繁必须**区分**：同给 "zh" 会让繁体用户拿到简体字形（或反之）。
+  check(
+    "简繁标签不相同（合并成一个 zh 会让另一侧字形出错）",
+    resolveHtmlLang(["schinese"]) !== resolveHtmlLang(["tchinese"]),
+    true,
+  );
+
+  // 根节点必须真的把它挂上去：只定义函数不挂 DOM 等于没修。
+  const idxTsx = readFileSync(join(here, "..", "src", "index.tsx"), "utf-8");
+  const langSites = (idxTsx.match(/lang=\{htmlLang\}/g) ?? []).length;
+  check(
+    "所有会让用户看到中文的返回分支都挂了 lang={htmlLang}",
+    langSites,
+    3, // 风扇页根 / 兜底错误区块 / 主页根
+  );
+  check(
+    "htmlLang 确实来自 createTranslator（而不是写死的常量）",
+    /createTranslator\(\)\)/.test(idxTsx) &&
+      /const \[\{ t, lang, htmlLang \}\] = useState/.test(idxTsx),
+    true,
+  );
+
+  // 上面那条只查**结构**（属性从哪来），查不出"值被写死"——
+  // 把 createTranslator 的 htmlLang 换成常量 `"zh-CN"` 时它照样 PASS。
+  // 所以这里必须**真求值** `createTranslator` 并断言输出**随输入变**。
+  const i18nMod = i18n;
+  check(
+    "能真求值 src/i18n/index.ts（否则下面几条是空转的）",
+    typeof i18nMod.createTranslator === "function",
+    true,
+  );
+
+  const zhCT = i18nMod.createTranslator(["schinese"]);
+  const twCT = i18nMod.createTranslator(["tchinese"]);
+  const enCT = i18nMod.createTranslator(["en"]);
+  check("createTranslator 暴露 htmlLang", typeof zhCT.htmlLang, "string");
+  check("createTranslator(简中).htmlLang = zh-CN", zhCT.htmlLang, "zh-CN");
+  check("createTranslator(繁中).htmlLang = zh-TW", twCT.htmlLang, "zh-TW");
+  check("createTranslator(英文).htmlLang = en", enCT.htmlLang, "en");
+  // 三条**互不相同**（简 / 繁 / 英）—— 写死任何常量都会至少违反一条。
+  check(
+    "htmlLang 随语言变化（写死常量会让本断言变红）",
+    new Set([zhCT.htmlLang, twCT.htmlLang, enCT.htmlLang]).size,
+    3,
+  );
+  // 同时确认 lang（查表用）与 htmlLang（字形用）**都是三值的同一个判据**：
+  // 简繁必须拿到**不同的**值 —— 它们不只是字形不同，**用词也不同**，
+  // 要查不同的文案表。（早先版本这里断言的是"简繁 lang 相同、共用一张表"，
+  // 那条断言等于把"繁体显示简体字"写成了预期行为。）
+  check("简繁的 lang 不同（要查不同的文案表）", zhCT.lang === twCT.lang, false);
+  check("简中 lang = zh-CN", zhCT.lang, "zh-CN");
+  check("繁中 lang = zh-TW", twCT.lang, "zh-TW");
+  check(
+    "简繁的 htmlLang 不同（字形要分开）",
+    zhCT.htmlLang === twCT.htmlLang,
+    false,
+  );
+  // lang 与 htmlLang 都是同一个三值判据的产物，不能各走一套。
+  check("lang 与 htmlLang 同源（同一个判据）", zhCT.lang, zhCT.htmlLang);
+  check("繁中的 lang 与 htmlLang 同源", twCT.lang, twCT.htmlLang);
+
+  // 从 src/i18n/<name>.ts 里逐条抓 `"键": 值`。
+  //
+  // **单双引号都要抓**：英文表里含内嵌双引号的条目写成
+  //   `"restore.fanModeRestored": 'Fan mode restored to "{mode}"',`
+  // 只匹配双引号会静默漏掉这几条，于是"键集一致"永远为真 —— 假绿。
+  // （v0.6.14 加恢复报告键时正是这么漏掉的，靠交叉核对才发现。）
   const parseTable = (name) => {
     const src = readFileSync(join(here, "..", "src", "i18n", `${name}.ts`), "utf-8");
-    // **单双引号都要抓**：英文表里含内嵌双引号的条目写成
-    //   `"restore.fanModeRestored": 'Fan mode restored to "{mode}"',`
-    // 只匹配双引号会静默漏掉这几条，于是"键集一致"永远为真 —— 假绿。
-    // （v0.6.14 加恢复报告键时正是这么漏掉的，靠下面新增的交叉核对才发现。）
     const out = {};
     for (const m of src.matchAll(/"([\w.]+)":\s*(["'])((?:\\.|(?!\2)[^\\])*)\2/g)) {
       out[m[1]] = m[3]
@@ -1739,6 +1937,113 @@ if (i18n === null) {
     }
     return out;
   };
+
+  // --- 繁体文案必须真的是繁体 ---
+  // 只断言"lang 标签不同"是不够的：标签对了、文案仍是简体，用户看到的还是简体字。
+  // 所以这里逐条查**真实文案**，用两岸差异明显的用词做判据。
+  const twTable = parseTable("zh-TW");
+  const cnTable = parseTable("zh-CN");
+  check("繁体表非空", Object.keys(twTable).length > 0, true);
+  check(
+    "繁体表条目数与简体表一致",
+    Object.keys(twTable).length,
+    Object.keys(cnTable).length,
+  );
+  // 用词差异：这些键在繁体表里必须是繁体写法。
+  const TW_EXPECT = {
+    "settings.section": "設定",
+    "settings.autoRestore": "Decky 啟動時自動恢復",
+    "fan.section": "風扇",
+    "fan.restoreDefault": "還原預設曲線",
+    "fan.mode.custom": "自訂",
+    "fan.mode.performance": "效能",
+    "battery.section": "電池狀態",
+    "battery.chargeModeSection": "充電模式",
+    "common.refresh": "重新整理",
+    "common.diagnostic": "診斷",
+    "error.readBattery": "讀取電池狀態失敗",
+    "restore.modeRestored": "充電模式已恢復為「{mode}」",
+    "restore.nothing": "沒有需要恢復的設定",
+  };
+  const twWrong = Object.entries(TW_EXPECT)
+    .filter(([key, expected]) => twTable[key] !== expected)
+    .map(([key, expected]) => `${key}(实际:${twTable[key] ?? "缺失"}/期望:${expected})`);
+  check("繁体表关键条目用繁体用词", twWrong.join(","), "");
+  // 反向：繁体表里**不该**出现这些简体专有字。
+  //
+  // ⚠ 只能用**简繁字形确实不同**的字。`池` `模` `式` 这类繁简同形的字放进来会
+  // 误报 —— 本项目刚踩过两次：先是「电池」两字一起写进字符组、`池` 被带进来，
+  // 于是「電池狀態」被判成含简体字。**写「电」就只写「电」，别连着词一起抄。**
+  // 下面每个字的右侧都是它对应的繁体写法：
+  //   设→設 风→風 电→電 复→復 认→認 读→讀 诊→診 储→儲 选→選 删→刪
+  //   样→樣 线→線 实→實 现→現 应→應 网→網 关→關 调→調 试→試 标→標
+  //   图→圖 节→節 点→點 统→統 传→傳 开→開 时→時 会→會 后→後 从→從
+  //   动→動 单→單 义→義 确→確 权→權 务→務 备→備 数→數 据→據 变→變
+  const SIMPLIFIED_ONLY =
+    /[设风电复认读诊储选删样线实现应网关调试图节点统传开时会后从动单义确权务备数据变]/;
+  const twHasSimplified = Object.entries(twTable)
+    .filter(([, value]) => SIMPLIFIED_ONLY.test(value))
+    .map(([key]) => key);
+  check(
+    "繁体表不含简体专有字（否则等于没转）",
+    twHasSimplified.join(","),
+    "",
+  );
+  // 简繁两张表必须真的不同 —— 全等说明繁体表是照抄的。
+  const identical = Object.keys(cnTable).filter(
+    (key) => twTable[key] === cnTable[key],
+  );
+  check(
+    "繁体表与简体表不完全相同（有实质差异）",
+    identical.length < Object.keys(cnTable).length,
+    true,
+  );
+  // 渲染层：繁体界面渲染出的中文必须是繁体。
+  check(
+    "繁体下渲染出繁体用词",
+    twCT.t("settings.section"),
+    "設定",
+  );
+  // ⚠ 这里**不能**写成 `"設定" === x ? "設定" : "设置"` ——
+  // 那是拿输出给自己定期望，恒等于真，测不出任何东西（假绿）。
+  // 必须写死简体那一侧的期望值。
+  check(
+    "简体下渲染出简体用词",
+    zhCT.t("settings.section"),
+    "设置",
+  );
+  check("英文下渲染出英文用词", enCT.t("settings.section"), "Settings");
+
+  // 上面几条按 `settings.section` 单键取样 —— 只改一个键的值就能骗过它们。
+  // 这里加一条**接线断言**：三张语言各自渲染一整个键集，逐键比对到源表，
+  // 证明 `TABLES` 里每个 Lang 指向的确实是**对应的那张表**（把 zh-TW 接成
+  // zhCN 时，内容断言读的是文件、看不见接线被改，只有这条会红）。
+  const tableByLang = {
+    "zh-CN": parseTable("zh-CN"),
+    "zh-TW": parseTable("zh-TW"),
+    en: parseTable("en-US"),
+  };
+  const miswired = [];
+  for (const [lang, table] of Object.entries(tableByLang)) {
+    // 用真实 createTranslator 路径渲染（不是直接读表）——这才经过 TABLES。
+    const ct = i18nMod.createTranslator([
+      lang === "zh-CN" ? "schinese" : lang === "zh-TW" ? "tchinese" : "en",
+    ]);
+    check(`createTranslator(${lang}).lang = ${lang}`, ct.lang, lang);
+    for (const [key, value] of Object.entries(table)) {
+      const rendered = ct.t(key);
+      // 带占位符的条目渲染后不等于模板原文，只比对无占位符的。
+      if (/\{\w+\}/.test(value)) continue;
+      if (rendered !== value) miswired.push(`${lang}:${key}`);
+    }
+  }
+  check(
+    "每种语言渲染出的文案都来自它自己的表（TABLES 接线正确）",
+    miswired.slice(0, 8).join(","),
+    "",
+  );
+
+  // 两张表：键集一致 + 占位符一致 + 英文表无汉字
   const zhFull = parseTable("zh-CN");
   const enFull = parseTable("en-US");
   check("中文表非空", Object.keys(zhFull).length > 0, true);

@@ -28,6 +28,7 @@ import glob
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +39,7 @@ import decky
 class Plugin:
     # ---------------------------------------------------------------- 常量
     SETTINGS_FILE = "f1pro-ec-control.json"
+    _settings_lock = threading.Lock()  # Shared by all writers in the plugin process.
 
     BEHAVIOUR_FILE = "charge_behaviour"
     THRESHOLD_FILE = "charge_control_end_threshold"
@@ -121,15 +123,24 @@ class Plugin:
     #: 曲线校验的报错就会顽固地留在英文）。
     _lang: str = "en"
 
-    #: 会走中文文案的语言标识。**必须把 Steam 的写法也算进来**：
-    #: 前端把 Steam 客户端语言原样透传，而 Steam 用的是 `schinese` /
-    #: `tchinese`（不是 `zh-CN`）。只认 `zh` 前缀的话，繁体中文用户会被
-    #: 判成英文 —— 界面已经是中文了、后端报错却是英文。
-    #: 前端 `src/i18n/index.ts` 的 `CHINESE_LOCALES` 是同一份名单，改动要同步。
+    #: 会走**简体**文案的语言标识。
+    #: **必须把 Steam 的写法也算进来**：前端把 Steam 客户端语言原样透传，
+    #: 而 Steam 用的是 `schinese` / `tchinese`（不是 `zh-CN`）。只认 `zh` 前缀
+    #: 的话，中文用户会被判成英文 —— 界面已经是中文了、后端报错却是英文。
+    #: 前端 `src/i18n/index.ts` 的 `SIMPLIFIED_LOCALES` 是同一份名单，改动要同步。
     _ZH_LANG_HINTS = (
         "zh",
         "schinese",
+    )
+
+    #: 会走**繁体**文案的语言标识（中國台灣地區用語）。
+    #: 与简体分开：两者用词不同（設定 / 風扇 / 電池 / 充電），不是只有字形差异。
+    #: 前端 `src/i18n/index.ts` 的 `TRADITIONAL_LOCALES` 是同一份名单。
+    _ZH_TW_LANG_HINTS = (
         "tchinese",
+        "zh-tw",
+        "zh-hk",
+        "zh-hant",
     )
 
     #: 充电模式 → 文案键（真正的文案在 `_MSG` 里，按语言取）。
@@ -149,16 +160,18 @@ class Plugin:
         FAN_MODE_CUSTOM: "fan.mode.custom",
     }
 
-    #: 全部界面文案（按语言分组）。
+    #: 全部界面文案（按语言分组：``zh-CN`` / ``zh-TW`` / ``en``）。
     #:
     #: 设计约定：
     #: - 键名 `<区域>.<用途>`，区域含 common / mode / fan / err / restore；
-    #: - **中英两表的键集必须完全一致**、占位符也必须一致（`tests/test_backend.py`
+    #: - **三张表的键集必须完全一致**、占位符也必须一致（`tests/test_backend.py`
     #:   的 `test_i18n` 会逐条核对）—— 缺一条就会在界面上显示成另一门语言或键名；
+    #: - 繁体（`zh-TW`）**不是**简体表的字形变体，用词本身不同，必须独立一张；
     #: - 占位符用 `{name}`，由 `_t` 用 `str.format` 替换；
     #: - **日志不放这里**：日志保持中文（面向开发者、不进界面）。
     _MSG: Dict[str, Dict[str, str]] = {
-        "zh": {
+        # 简体中文
+        "zh-CN": {
             # 充电模式名
             "mode.auto": "正常充电",
             "mode.inhibitAwake": "开机旁路",
@@ -256,6 +269,113 @@ class Plugin:
             "common.fanControl": "风扇控制",
             "common.chargeControl": "电池控制",
             "err.restoreFailed": "{area_key}恢复失败：{detail}",
+        },
+        # 繁體中文（中國台灣地區用語）。
+        #
+        # **为什么不是复用 "zh"**：繁体不只是字形不同，**用词本身就不同**
+        # （設定 / 風扇 / 電池 / 充電 / 預設）。共用一张表的话繁体用户看到的
+        # 仍是简体字 —— 那是功能没做完。三张表的键集与占位符必须完全一致，
+        # `tests/test_backend.py::test_i18n` 会逐条核对。
+        "zh-TW": {
+            # 充電模式名
+            "mode.auto": "正常充電",
+            "mode.inhibitAwake": "開機旁路",
+            "mode.inhibit": "始終旁路",
+            "mode.forceDischarge": "強制放電",
+            # 風扇模式名
+            "fan.mode.auto": "自動",
+            "fan.mode.quiet": "靜音",
+            "fan.mode.balanced": "均衡",
+            "fan.mode.performance": "效能",
+            "fan.mode.custom": "自訂",
+            # 風扇控制權讀回標籤（隨 get_status 下發）
+            "fan.control.manual": "手動 PWM",
+            "fan.control.auto": "EC 自動",
+            "fan.control.unknown": "未知（{value}）",
+            # 電池節點
+            "err.noBatteryNode": (
+                "未找到支援充電控制的電池節點"
+                "（需要 /sys/class/power_supply/BAT*/charge_behaviour）"
+            ),
+            # 通用錯誤包裝
+            # 這一區的措辭裡顯式點出 `_root` 是**寫錯的**寫法（不要用 _root，
+            # 會被 Decky 降權，於是所有 sysfs 寫入 EACCES 而介面看起來一切正常）。
+            # `package.py` 的過時建議掃描會檢查這一點：提到它的行裡**不要**
+            # 省掉糾正說明（陰性標記詞表見 package.py 的 CORRECTION_MARKERS）。
+            # 注意：那張標記詞表只認**簡體**的糾正詞（不是 / 寫成 / 不要 …），
+            # 所以這幾行註釋必須維持簡體，不要順手轉成繁體。
+            "err.noPermission": (
+                "沒有權限寫入{what}節點；請確認 plugin.json 的 flags 包含 \"root\""
+                "（不是 _root），且外掛由 Decky 載入。"
+                "目前 uid={uid}，寫 sysfs 需要 uid 0。"
+            ),
+            "err.writeRejected": "核心拒絕了寫入：{exc}",
+            # 充電模式
+            "err.invalidChargeMode": "無效的充電模式：{mode}",
+            "err.noBehaviourNode": "目前核心沒有提供 charge_behaviour 節點",
+            "err.modeUnsupported": "目前核心不支援「{label}」；該節點可用值：{available}",
+            "err.modeNotApplied": "寫入後狀態未生效：預期 {mode}，核心實際回傳 {actual}",
+            "err.noneValue": "無",
+            # 充電上限
+            "err.thresholdNotInt": "充電上限必須是整數",
+            "err.thresholdRange": (
+                "充電上限必須在 {min}%–{max}% 之間，或使用 {disabled}% 解除限制"
+            ),
+            "err.noThresholdNode": "目前核心沒有提供 charge_control_end_threshold 節點",
+            "err.thresholdUnreadable": (
+                "已寫入 {value}%，但此節點無法讀取，無法確認是否生效（若裝置行為正確可繼續使用）"
+            ),
+            "err.thresholdAdjusted": "核心將上限調整為 {actual}%，沒有接受 {value}%",
+            # 風扇門檻
+            "err.fanGate": (
+                "無法確認風扇驅動是 oxpec（電池節點沒有 charge_behaviour / 充電上限）："
+                "不同驅動的 pwm1_enable 取值含義不同，為避免把 EC 置於手動全速，風扇控制已停用"
+            ),
+            "err.fanNodesMissing": "未找到 hwmon「{temp}」或「{controller}」及其風扇屬性節點",
+            # 曲線驗證
+            "err.curvePointCount": "曲線必須恰好包含 {count} 個節點",
+            "err.curvePointPair": "每個曲線節點必須包含「溫度」和「PWM」兩個值",
+            "err.curvePointInt": "曲線節點的溫度與 PWM 必須是整數",
+            "err.curveTempRange": "溫度必須在 {min}–{max}°C 之間",
+            "err.curvePwmRange": "PWM 必須在 {min}–{max} 之間",
+            "err.curveNotIncreasing": "曲線節點的溫度必須嚴格遞增（每個節點都要比前一個更高）",
+            # 風扇模式切換
+            "err.invalidFanMode": "無效的風扇模式：{mode}",
+            "err.fanHandoverUnconfirmed": "交還 EC 自動控制後未確認生效",
+            "err.fanManualUnconfirmed": "切換手動 PWM 控制後未確認生效",
+            "err.fanUnloading": "外掛正在卸載，本次轉換已取消",
+            "err.fanThreadStartFailed": "控制執行緒啟動失敗（舊執行緒未結束）",
+            # 啟動恢復報告
+            "restore.fanEcAuto": "風扇已確認處於 EC 自動控制",
+            "restore.fanHandoverUnconfirmed": "風扇交還 EC 後未確認生效",
+            "restore.fanModeRestored": "風扇模式已恢復為「{mode}」",
+            "restore.fanManualUnconfirmed": "風扇切換為手動控制後未確認生效（目標「{mode}」）",
+            "restore.autoOff": "啟動自動恢復已關閉",
+            "restore.batteryMissing": "未找到電池節點：{exc}",
+            "restore.noThresholdNode": "核心無 charge_control_end_threshold，略過上限恢復",
+            "restore.thresholdRestored": "充電上限已恢復為 {value}%",
+            "restore.thresholdUnconfirmed": "充電上限恢復後未確認生效（目標 {value}%）",
+            "restore.noBehaviourNode": "核心無 charge_behaviour，略過模式恢復",
+            "restore.modeUnsupported": "核心不支援「{mode}」，模式未恢復",
+            "restore.modeRestored": "充電模式已恢復為「{mode}」",
+            "restore.modeUnconfirmed": "充電模式恢復後未確認生效（目標「{mode}」）",
+            "restore.nothing": "沒有需要恢復的設定",
+            # 電池探測
+            "err.batteryProbe": "未找到支援充電控制的電池節點",
+            # 風扇無法使用的其他原因（`_fan_node` / `_fan_temp_node` 拋出）
+            "err.fanControllerNodeMissing": "未找到 F1 Pro 風扇控制節點（oxp_ec）",
+            "err.fanTempNodeMissing": "未找到 CPU 溫度感測器（k10temp）",
+            # 風扇控制迴圈裡會回傳給介面的錯誤
+            "err.fanPwmUnreadable": "PWM 寫入後無法讀取確認",
+            "err.fanPwmMismatch": "PWM 寫入後讀回 {actual}，與目標 {target} 不符",
+            "err.fanTempUnreadable": "無法讀取 CPU 溫度",
+            "err.fanReclaimUnconfirmed": "重新取得手動控制權後未確認生效",
+            # 名詞片段：供 `err.restoreFailed` 拼裝，也讓錯誤裡能帶上"哪個環節"
+            "common.chargeMode": "充電模式",
+            "common.chargeLimit": "充電上限",
+            "common.fanControl": "風扇控制",
+            "common.chargeControl": "電池控制",
+            "err.restoreFailed": "{area_key}恢復失敗：{detail}",
         },
         "en": {
             # mode names
@@ -522,6 +642,7 @@ class Plugin:
 
         # 风扇控制线程
         self._fan_thread: Optional[threading.Thread] = None
+        self._fan_handover_unconfirmed = False
         self._fan_stop_event = threading.Event()
         self._fan_lock = threading.Lock()
         # **转换锁**：覆盖一次"完整的风扇控制权转换"——停线程 → 取/交控制权 →
@@ -695,6 +816,17 @@ class Plugin:
             os.path.join(path, self.BEHAVIOUR_FILE)
         ) or self._node_exists(os.path.join(path, self.THRESHOLD_FILE))
 
+    def _require_fan_handover_node(self) -> str:
+        """Resolve the identified EC's enable node without requiring telemetry."""
+        if not self._fan_driver_ok():
+            raise RuntimeError(self._t("err.fanGate"))
+        controller = self._find_hwmon_by_name(self.FAN_CONTROLLER)
+        if controller:
+            node = os.path.join(controller, self.FAN_ENABLE_FILE)
+            if self._node_exists(node):
+                return os.path.realpath(node)
+        raise RuntimeError(self._t("err.fanControllerNodeMissing"))
+
     def _fan_unavailable_reason(self) -> Optional[str]:
         """风扇控制不可用的原因；可用时返回 None。"""
         if not self._fan_driver_ok():
@@ -762,36 +894,33 @@ class Plugin:
         # 节点不可用不是"操作失败"，而是这台机器没有这个能力：
         # 返回 available=False 让界面安静地降级，不要每次轮询都弹错误。
         reason = self._fan_unavailable_reason()
+        status.update(available=reason is None, reason=reason)
+        try:
+            enable_node = self._require_fan_handover_node()
+        except RuntimeError:
+            enable_node = None
+        enable = self._parse_int(self._read_or_none(enable_node)) if enable_node else None
+        manual, auto = self._fan_control_mode(enable)
+        unconfirmed = self._fan_handover_unconfirmed
+        auto = auto and not unconfirmed
+        label = (
+            self._t("fan.control.manual") if manual else
+            self._t("fan.control.auto") if auto else
+            self._t("fan.control.unknown", value=enable if not unconfirmed else None)
+        )
+        status.update(
+            handover_available=enable_node is not None,
+            handover_error=self._t("err.fanHandoverUnconfirmed") if unconfirmed else None,
+            pwm_enable=enable, pwm_enable_label=label, manual=manual, auto=auto,
+        )
         if reason:
-            status["available"] = False
-            status["reason"] = reason
             return status
 
-        # 只读一次 enable，再统一翻译，避免两次读取之间状态变化导致
-        # manual 与 auto 同时为真/为假这种自相矛盾的结果。
-        enable = self._fan_enable_raw()
-        manual, auto = self._fan_control_mode(enable)
         status.update(
-            {
-                "available": True,
-                "reason": None,
-                "temperature": self._read_fan_temperature(),
-                "rpm": self._parse_int(self._read_or_none(self._fan_node(self.FAN_RPM_FILE))),
-                "pwm": self._parse_int(self._read_or_none(self._fan_node(self.FAN_PWM_FILE))),
-                "pwm_enable": enable,
-                "pwm_enable_label": (
-                    self._t("fan.control.manual")
-                    if manual
-                    else (
-                        self._t("fan.control.auto")
-                        if auto
-                        else self._t("fan.control.unknown", value=enable)
-                    )
-                ),
-                "manual": manual,
-                "auto": auto,
-                "custom_curve": self._get_fan_curve(self.FAN_MODE_CUSTOM),
-            }
+            temperature=self._read_fan_temperature(),
+            rpm=self._parse_int(self._read_or_none(self._fan_node(self.FAN_RPM_FILE))),
+            pwm=self._parse_int(self._read_or_none(self._fan_node(self.FAN_PWM_FILE))),
+            custom_curve=self._get_fan_curve(self.FAN_MODE_CUSTOM),
         )
         if mode != self.FAN_MODE_AUTO:
             status["curve"] = self._get_fan_curve(mode)
@@ -988,18 +1117,32 @@ class Plugin:
 
     def _save_settings(self, data: Dict[str, Any]) -> None:
         path = self._settings_file()
-        tmp = f"{path}.tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=os.path.dirname(path),
+                prefix=f".{os.path.basename(path)}.", suffix=".tmp", delete=False,
+            ) as handle:
+                tmp = handle.name
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
 
     def _update_setting(self, key: str, value: Any) -> None:
-        settings = self._load_settings()
-        if value is None:
-            settings.pop(key, None)
-        else:
-            settings[key] = value
-        self._save_settings(settings)
+        with self._settings_lock:
+            settings = self._load_settings()
+            if value is None:
+                settings.pop(key, None)
+            else:
+                settings[key] = value
+            self._save_settings(settings)
 
     # ------------------------------------------------------------- 错误信息
     def _error_message(self, exc: Exception, what: Optional[str] = None) -> str:
@@ -1132,8 +1275,12 @@ class Plugin:
     async def set_locale(self, lang: str) -> Dict[str, Any]:
         """记录界面语言（由前端挂载时探测后告知）。
 
-        只接受中文 / 英文两类，其余（含取不到）一律落回 ``"en"`` ——
-        不要因为前端传了个没见过的值就让后端文案变成键名。
+        只接受简体中文 / 繁体中文 / 英文三类，其余（含取不到）一律落回 ``"en"``
+        —— 不要因为前端传了个没见过的值就让后端文案变成键名。
+
+        **简繁分开**（``"zh"`` → ``"zh-CN"``，``"tchinese"`` → ``"zh-TW"``）：
+        两者用词不同（設定 / 風扇 / 電池 / 充電），要查不同的文案表。
+        早先版本只有 ``"zh"`` / ``"en"`` 两值，繁体用户拿到的是简体文案。
 
         **必须写类属性、不能用 `self._lang = ...`**：后者会创建一个同名**实例**
         属性去遮蔽类属性，而 `_normalize_fan_curve` 是 `@classmethod`、
@@ -1142,9 +1289,13 @@ class Plugin:
         的全局状态（Decky 只会有一个实例），放类上语义也对。
         """
         normalized = str(lang).strip().lower()
-        Plugin._lang = (
-            "zh" if normalized.startswith(self._ZH_LANG_HINTS) else "en"
-        )
+        if normalized.startswith(self._ZH_TW_LANG_HINTS):
+            resolved = "zh-TW"
+        elif normalized.startswith(self._ZH_LANG_HINTS):
+            resolved = "zh-CN"
+        else:
+            resolved = "en"
+        Plugin._lang = resolved
         decky.logger.info(f"F1Pro EC Control: 界面语言设为 {Plugin._lang}")
         return {"ok": True}
 
@@ -1351,6 +1502,10 @@ class Plugin:
         # 不会报错、只会让 EC 卡在手动满速，所以宁可多查一次。
         self._require_fan_support()
 
+        temperature = self._read_fan_temperature()
+        if temperature is None:
+            raise RuntimeError(self._t("err.fanTempUnreadable"))
+
         # 确认控制权还在我们手里。EC 复位、或其它工具把 pwm1_enable 改回自动后，
         # 继续写 pwm1 是**不会生效**的——那会变成"界面说手动、实际自动"。
         #
@@ -1392,10 +1547,10 @@ class Plugin:
             # 确认失败就抛异常，交给调用方走 fail-safe。
             if not self._wait_for(self._fan_is_manual):
                 raise RuntimeError(self._t("err.fanReclaimUnconfirmed"))
-
-        temperature = self._read_fan_temperature()
-        if temperature is None:
-            raise RuntimeError(self._t("err.fanTempUnreadable"))
+            # 接管/读回可能等待；不拿接管之前的温度写这一轮 PWM。
+            temperature = self._read_fan_temperature()
+            if temperature is None:
+                raise RuntimeError(self._t("err.fanTempUnreadable"))
 
         # 安全保护优先于任何曲线：达到 85°C 一律满速。
         is_safety_override = temperature >= self.FAN_SAFETY_TEMP
@@ -1461,93 +1616,73 @@ class Plugin:
         return False
 
     def _fan_control_loop(self) -> None:
-        while not self._fan_stop_event.is_set():
+        while self._fan_acquire_transition_or_stop():
             try:
-                mode = self._load_settings().get("fan_mode", self.FAN_MODE_AUTO)
-                if mode == self.FAN_MODE_AUTO:
+                if self._fan_stop_event.is_set() or self._fan_unloading:
                     return
-                # 单步写入也要在**转换锁**里做，否则控制线程会在某个 RPC 转换
-                # 的中途插进来写 pwm1。典型后果：RPC 刚写入手动、正在验证，
-                # 线程按旧曲线写了一次 PWM；或者 RPC 正在交还 EC、线程又把
-                # pwm1_enable 切回手动。锁是 RLock，线程不会与自己死锁。
-                if not self._fan_acquire_transition_or_stop():
+                if self._load_settings().get("fan_mode", self.FAN_MODE_AUTO) == self.FAN_MODE_AUTO:
                     return
-                try:
-                    self._fan_step()
-                finally:
-                    self._fan_transition_lock.release()
-            except Exception as exc:  # noqa: BLE001 - 风扇线程不能带异常退出
+                self._fan_step()
+            except Exception as exc:  # noqa: BLE001
                 decky.logger.error(f"F1Pro Fan: 控制异常：{exc}")
-                # 走统一的失败兜底，**不要在这里自己写 pwm1_enable**。
-                #
-                # 关键原因：_fan_step() 的异常来源之一就是门禁失效
-                # （_require_fan_support 抛错）。此时驱动身份已经无法确认，
-                # 而 pwm1_enable 的取值语义是驱动相关的——再写 2 有可能被
-                # 旧驱动解释成"手动"，反而把风扇钉在手动状态上。
-                # _fan_fail_safe() 内部会重新执行门禁检查，门禁失效时不写任何
-                # 风扇节点，正好是这个场景需要的语义。
+                # 同一把转换锁内处理故障，不能在新的 RPC 切换之后再兜底。
                 self._fan_fail_safe()
-                self._update_setting("fan_mode", self.FAN_MODE_AUTO)
                 return
+            finally:
+                self._fan_transition_lock.release()
             self._fan_stop_event.wait(self.FAN_POLL_INTERVAL)
 
     def _fan_handover_to_ec(self) -> bool:
-        """停止控制线程并把控制权交还 EC（``pwm1_enable = 2``）。
-
-        这是"把风扇交回去"的**唯一底层入口**，所以门禁放在自己身上，
-        不指望调用方先检查：只要驱动身份无法确认，就一个字都不写。
-        理由是 ``pwm1_enable`` 的语义是驱动相关的（见 ``_fan_driver_ok``），
-        在错误的驱动上写 ``2`` 可能被解释成别的含义，反而把风扇钉住。
-
-        目前 ``_fan_fail_safe`` 也在自己的路径上查一次门禁，看似重复——
-        但那是**兜底**语义（不写任何节点），这里是**安全闸**语义（不写这个
-        节点），两者不能互相替代：以后新增调用方时，只要走到这里就自动受保护。
-
-        **停线程超时怎么办**：不能当作"停好了"继续往下走，也不能因为停不掉
-        就干脆不交还。两种选择的后果不一样：
-
-        - 不写：EC 会留在手动 PWM 上，而控制线程迟早会退出（I/O 总会返回），
-          于是风扇永久停在"不跟温度走、也没有 85°C 保护"的状态；
-        - 继续写：上面 ``_stop_fan_controller()`` 已经推进一步世代号，
-          **在途的那一步会在下一个检查点作废**，不会再把控制权抢回手动，
-          所以这次写入是安全的，EC 能回到自动。
-
-        所以这里**继续写**，但**如实返回失败**（``confirmed and stopped``）：
-        调用方据此走失败分支（不更新设置、界面显示失败），而不是"看起来交还
-        成功、实际线程还在跑"。
-        """
+        """Stop/invalidate the worker; write and verify auto on the same verified node."""
+        self._fan_handover_unconfirmed = True
         stopped = self._stop_fan_controller()
         if not stopped:
             decky.logger.error(
                 "F1Pro Fan: 控制线程未在超时内退出，仍尝试交还 EC，但本次转换判为失败"
             )
         try:
-            self._require_fan_support()
-
-            node = self._fan_node(self.FAN_ENABLE_FILE)
-            # 只有在**读回也确认是自动**、且确实不需要改动时才跳过写入。
-            # 不能只凭一次读回值就提前 return：sysfs 读回可能滞后于 EC 寄存器
-            # （真实硬件上出现过），那种情况下"看起来是自动"而 EC 其实在手动，
-            # 跳过写入就等于把风扇留在手动状态。所以一律写出期望值，
-            # 再靠下面的 _wait_for 确认——多写一次自动是幂等的，代价远小于漏写。
-            self._write_node(node, str(self.FAN_ENABLE_AUTO))
-            confirmed = self._wait_for(self._fan_is_auto)
-            return confirmed and stopped
+            node = self._require_fan_handover_node()
+            for attempt in range(2):
+                # 交还可能因 EC 暂时忙或读回超时而失败，有限重试且不切换目标。
+                if attempt and self._require_fan_handover_node() != node:
+                    break
+                try:
+                    # 一律写入：写入前读回可能滞后，不能代替交还。
+                    self._write_node(node, str(self.FAN_ENABLE_AUTO))
+                except OSError:
+                    if attempt:
+                        raise
+                    continue
+                confirmed = self._wait_for(
+                    lambda: self._require_fan_handover_node() == node
+                    and self._parse_int(self._read_or_none(node)) == self.FAN_ENABLE_AUTO
+                )
+                if confirmed:
+                    self._fan_handover_unconfirmed = not stopped
+                    return stopped
+            decky.logger.error("F1Pro Fan: 交还 EC 后未确认生效")
         except Exception as exc:  # noqa: BLE001
             decky.logger.error(f"F1Pro Fan: 交还 EC 失败：{exc}")
-            return False
+        return False
+
+    def _fan_save_safe_preference(self) -> None:
+        # 记录的是下次启动的请求，不是这次交还已生效。运行时错误独立保留。
+        try:
+            self._update_setting("fan_mode", self.FAN_MODE_AUTO)
+        except OSError as exc:
+            decky.logger.error(f"F1Pro Fan: 无法保存自动模式偏好：{exc}")
 
     def _fan_fail_safe(self) -> bool:
-        """出错时的兜底：停掉控制线程并把控制权交还 EC。
+        confirmed = self._fan_handover_to_ec()
+        self._fan_save_safe_preference()
+        return confirmed
 
-        任何一步失败后都必须走这里。最坏的情况是"已写入 ``pwm1_enable = 1``
-        但控制线程没起来"——那台风扇会停在手动 PWM 上不跟温度走、也没有
-        85°C 保护，比直接交还 EC 危险得多。
-        """
-        self._stop_fan_controller()
-        if self._fan_unavailable_reason():
-            return False
-        return self._fan_handover_to_ec()
+    def _fan_transition_error(self, exc: Exception, confirmed: bool) -> Dict[str, Any]:
+        error = self._error_message(exc, self._t("common.fanControl"))
+        warning = self._t("err.fanHandoverUnconfirmed")
+        if not confirmed and warning not in error:
+            error = f"{error} · {warning}"
+        return {"ok": False, "error": error}
 
     def _fan_apply_manual(self, mode: str) -> bool:
         """切到手动 PWM，立即按当前温度写一次，然后启动控制线程。
@@ -1562,6 +1697,11 @@ class Plugin:
             于是 RPC 报 ``ok=True``、设置与 EC 都是手动模式，却没有控制循环：
             风扇不跟温度走、85 °C 保护也失效，比直接交还 EC 危险得多。
         """
+        self._require_fan_support()
+        if self._read_fan_temperature() is None:
+            raise RuntimeError(self._t("err.fanTempUnreadable"))
+        if self._fan_unloading:
+            raise RuntimeError(self._t("err.fanUnloading"))
         node = self._fan_node(self.FAN_ENABLE_FILE)
         self._write_node(node, str(self.FAN_ENABLE_MANUAL))
         # 读回值 0 也代表手动（满速），所以这里必须用 _fan_is_manual 而不是 == 1。
@@ -1581,6 +1721,7 @@ class Plugin:
                 "F1Pro Fan: 控制线程启动失败（旧线程未退出），切换手动控制判为失败"
             )
             return False
+        self._fan_handover_unconfirmed = False
         return True
 
     # ----------------------------------------------------------- 风扇 RPC
@@ -1637,8 +1778,6 @@ class Plugin:
         with self._fan_transition_lock:
             self._fan_transition_active = True
             try:
-                self._require_fan_support()
-
                 if mode == self.FAN_MODE_AUTO:
                     if not self._fan_handover_to_ec():
                         raise RuntimeError(self._t("err.fanHandoverUnconfirmed"))
@@ -1660,9 +1799,11 @@ class Plugin:
                 # 失败时绝不能把机器留在「已写入手动 PWM 但无人控制」的状态：
                 # 停线程 → 交还 EC。把保存的模式也改回自动同样重要，
                 # 否则下次启动还会照着手动模式再恢复一次。
-                self._fan_fail_safe()
-                self._update_setting("fan_mode", self.FAN_MODE_AUTO)
-                return {"ok": False, "error": self._error_message(exc, self._t("common.fanControl"))}
+                if mode == self.FAN_MODE_AUTO:
+                    # 交还已经尝试过，保留实际确认结果；不要重试后覆盖原错误。
+                    self._fan_save_safe_preference()
+                    return self._fan_transition_error(exc, not self._fan_handover_unconfirmed)
+                return self._fan_transition_error(exc, self._fan_fail_safe())
             finally:
                 self._fan_transition_active = False
 
@@ -1705,9 +1846,7 @@ class Plugin:
                 # 走到这里说明是"应用"环节炸了（读温度、写 PWM 等），
                 # 与上面一样必须收敛到"交还 EC"，不能留手动状态无人控制。
                 decky.logger.error(f"F1Pro Fan: 应用自定义曲线失败：{exc}")
-                self._fan_fail_safe()
-                self._update_setting("fan_mode", self.FAN_MODE_AUTO)
-                return {"ok": False, "error": self._error_message(exc, self._t("common.fanControl"))}
+                return self._fan_transition_error(exc, self._fan_fail_safe())
             finally:
                 self._fan_transition_active = False
 
@@ -1803,15 +1942,17 @@ class Plugin:
         留在手动 PWM。上一次插件崩溃 / 被 kill -9 时 ``_unload`` 不会执行，
         EC 就会停在手动模式——那种状态下风扇不再跟随温度、85°C 保护也失效。
         """
-        if self._fan_unavailable_reason():
-            return
-
         settings = self._load_settings()
         saved = settings.get("fan_mode", self.FAN_MODE_AUTO)
         if saved not in self.FAN_MODES:
             saved = self.FAN_MODE_AUTO
 
-        handover = saved == self.FAN_MODE_AUTO or not settings.get("auto_restore", True)
+        # A missing manual-control prerequisite does not rule out EC handback.
+        manual_requested = saved != self.FAN_MODE_AUTO and settings.get("auto_restore", True)
+        manual_unavailable = manual_requested and self._fan_unavailable_reason() is not None
+        if not manual_requested and not self._find_hwmon_by_name(self.FAN_CONTROLLER):
+            return
+        handover = not manual_requested or manual_unavailable
         if handover:
             # 这里**不要**先看一眼 _fan_is_auto() 就 return。
             #
@@ -1827,7 +1968,7 @@ class Plugin:
             # 所以：交还失败就说失败；成功则统一说"已确认处于自动控制"。
             # 分不清是真本来就自动、还是刚纠正了一个滞后读数，但两种情况
             # 的结论一样——现在确实处于 EC 自动控制，这不影响用户判断。
-            if self._fan_handover_to_ec():
+            if (self._fan_fail_safe() if manual_unavailable else self._fan_handover_to_ec()):
                 report.append(self._report_entry("restore.fanEcAuto"))
             else:
                 report.append(self._report_entry("restore.fanHandoverUnconfirmed"))
@@ -1846,7 +1987,8 @@ class Plugin:
                 report.append(
                     self._report_entry("restore.fanManualUnconfirmed", mode=saved)
                 )
-                self._fan_fail_safe()
+                if not self._fan_fail_safe():
+                    report.append(self._report_entry("restore.fanHandoverUnconfirmed"))
         except Exception as exc:  # noqa: BLE001
             report.append(
                 self._report_entry(
@@ -1855,7 +1997,8 @@ class Plugin:
                     detail=self._error_message(exc, self._t("common.fanControl")),
                 )
             )
-            self._fan_fail_safe()
+            if not self._fan_fail_safe():
+                report.append(self._report_entry("restore.fanHandoverUnconfirmed"))
 
     def _restore_sync(self) -> None:
         report: List[Dict[str, Any]] = []
@@ -2008,8 +2151,6 @@ class Plugin:
         try:
 
             def _release() -> None:
-                if self._fan_unavailable_reason():
-                    return
                 # **在取走控制权那一刻就把卸载标志置位**（见 _fan_unloading）：
                 # 之后无论转换锁有没有拿到，控制步骤都不会再把 EC 抢回手动、
                 # 在途的 RPC 也不会再报成功。这一步必须在这里做，不能挪到
