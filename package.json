@@ -1,6 +1,6 @@
 {
   "name": "f1pro-ec-control",
-  "version": "0.6.15",
+  "version": "0.6.16",
   "description": "OneXFly F1 Pro (HX 370) charge mode, bypass charging, charge limit and fan control for Decky Loader on SteamOS.",
   "type": "module",
   "main": "dist/index.js",
@@ -20,7 +20,7 @@
     "test:backend": "node scripts/run-tests.mjs backend",
     "test:all": "node scripts/run-tests.mjs all"
   },
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "devDependencies": {
     "@decky/rollup": "^1.0.2",
     "@decky/ui": "^4.11.0",

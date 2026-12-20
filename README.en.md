@@ -12,7 +12,7 @@ It covers two groups of features: **charge control** (bypass-power switch + char
 > names as two different plugins, so upgrade by removing the old one first — see
 > "Upgrading from an older version" at the end of this file.
 
-**Current version**: `v0.6.15` · **Requires**: SteamOS + Decky Loader · **Does not touch** TDP / CPU scheduling (coexists with SimpleDeckyTDP)
+**Current version**: `v0.6.16` · **Requires**: SteamOS + Decky Loader · **Does not touch** TDP / CPU scheduling (coexists with SimpleDeckyTDP)
 
 **UI language**: follows the Steam client — Simplified Chinese gets Simplified, **Traditional Chinese gets Traditional** (Taiwan, China wording), every other language falls back to English. The plugin root carries a matching `lang` attribute so CJK punctuation and glyph forms render with the correct regional variant.
 
@@ -109,7 +109,7 @@ The section "How the charge limit relates to each mode" below gives the register
 
 ### Option 1: install the ZIP from Decky (recommended)
 
-1. Copy `F1ProECControl-v0.6.15.zip` to the handheld.
+1. Copy `F1ProECControl-v0.6.16.zip` to the handheld.
 2. Open Decky → Settings (gear) → **Developer** → enable "Developer Mode".
 3. On that page pick **Install Plugin from ZIP** (or paste the local path of the zip into "Install from URL") and select the zip.
 4. Back in the QAM, **F1Pro EC Control** appears in the plugin list.
@@ -476,7 +476,7 @@ When debugging, hand over the contents of both places together.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+This project’s own work is licensed under the source-available **MITNC-1.0**; see [LICENSE](LICENSE). Third-party dependencies retain their own licenses. Versions v0.6.15 and earlier already released under MIT are unaffected.
 
 ---
 
